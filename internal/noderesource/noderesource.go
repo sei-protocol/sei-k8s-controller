@@ -827,7 +827,7 @@ func assertOperatorKeyringContainment(node *seiv1alpha1.SeiNode, spec *corev1.Po
 
 // GenerateHeadlessService produces the desired headless Service for a SeiNode.
 func GenerateHeadlessService(node *seiv1alpha1.SeiNode) *corev1.Service {
-	ports := append(ServicePorts(), corev1.ServicePort{
+	ports := append(ServicePorts(node), corev1.ServicePort{
 		Name:       servicePortNameAPI,
 		Port:       RBACProxyPort,
 		TargetPort: intstr.FromInt32(RBACProxyPort),
@@ -882,9 +882,20 @@ func GenerateDataPVC(node *seiv1alpha1.SeiNode, p PlatformConfig) *corev1.Persis
 // Ports
 // ---------------------------------------------------------------------------
 
-// ContainerPorts returns the container port list for seid.
-func ContainerPorts() []corev1.ContainerPort {
+// nodePorts returns the seid ports a node listens on. seid v6.8 removed the
+// Cosmos gRPC server, so only frozen nodes, which stay on the binary of the
+// upgrade they hold at, still serve gRPC.
+func nodePorts(node *seiv1alpha1.SeiNode) []seiconfig.NodePort {
 	np := seiconfig.NodePorts()
+	if node.Spec.Freeze() != nil {
+		return np
+	}
+	return slices.DeleteFunc(np, func(p seiconfig.NodePort) bool { return p.Name == seiconfig.PortNameGRPC })
+}
+
+// ContainerPorts returns the container port list for seid.
+func ContainerPorts(node *seiv1alpha1.SeiNode) []corev1.ContainerPort {
+	np := nodePorts(node)
 	ports := make([]corev1.ContainerPort, len(np))
 	for i, p := range np {
 		ports[i] = corev1.ContainerPort{Name: p.Name, ContainerPort: p.Port, Protocol: corev1.ProtocolTCP}
@@ -893,8 +904,8 @@ func ContainerPorts() []corev1.ContainerPort {
 }
 
 // ServicePorts returns the service port list for the headless Service.
-func ServicePorts() []corev1.ServicePort {
-	np := seiconfig.NodePorts()
+func ServicePorts(node *seiv1alpha1.SeiNode) []corev1.ServicePort {
+	np := nodePorts(node)
 	ports := make([]corev1.ServicePort, len(np))
 	for i, p := range np {
 		ports[i] = corev1.ServicePort{Name: p.Name, Port: p.Port, TargetPort: intstr.FromInt32(p.Port), Protocol: corev1.ProtocolTCP}
@@ -1417,7 +1428,7 @@ func buildNodeMainContainer(node *seiv1alpha1.SeiNode) corev1.Container {
 		Command:      []string{"seid"},
 		Args:         []string{seidStartSubcommand, seidHomeFlag, dataDir},
 		VolumeMounts: mounts,
-		Ports:        ContainerPorts(),
+		Ports:        ContainerPorts(node),
 		StartupProbe: &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{
 				TCPSocket: &corev1.TCPSocketAction{

@@ -2,6 +2,7 @@ package noderesource
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -677,24 +678,41 @@ func TestGenerateNodeHeadlessService(t *testing.T) {
 	g.Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
 	g.Expect(svc.Spec.PublishNotReadyAddresses).To(BeTrue())
 	g.Expect(svc.Spec.Selector).To(Equal(map[string]string{NodeLabel: "mynet-0"}))
-	g.Expect(svc.Spec.Ports).To(HaveLen(8))
+	g.Expect(svc.Spec.Ports).To(HaveLen(7))
 }
 
-func TestServicePorts_SevenExpectedPorts(t *testing.T) {
-	g := NewWithT(t)
-	ports := ServicePorts()
-	g.Expect(ports).To(HaveLen(7))
-	portNums := make([]int32, len(ports))
-	for i, p := range ports {
-		portNums[i] = p.Port
+func TestNodePorts_GRPCOnlyOnFrozenNodes(t *testing.T) {
+	base := []int32{1317, 8545, 8546, 26656, 26657, 26660}
+	cases := map[string]struct {
+		spec seiv1alpha1.SeiNodeSpec
+		want []int32
+	}{
+		"unfrozen full node": {seiv1alpha1.SeiNodeSpec{FullNode: &seiv1alpha1.FullNodeSpec{}}, base},
+		"unfrozen validator": {seiv1alpha1.SeiNodeSpec{Validator: &seiv1alpha1.ValidatorSpec{}}, base},
+		"frozen full node": {
+			seiv1alpha1.SeiNodeSpec{FullNode: &seiv1alpha1.FullNodeSpec{Freeze: &seiv1alpha1.FreezeSpec{Height: 100}}},
+			append(slices.Clone(base), seiconfig.PortGRPC),
+		},
+		"frozen archive": {
+			seiv1alpha1.SeiNodeSpec{Archive: &seiv1alpha1.ArchiveSpec{Freeze: &seiv1alpha1.FreezeSpec{Height: 100}}},
+			append(slices.Clone(base), seiconfig.PortGRPC),
+		},
 	}
-	g.Expect(portNums).To(ConsistOf(int32(1317), int32(8545), int32(8546), int32(9090), int32(26656), int32(26657), int32(26660)))
-}
-
-func TestContainerPorts_SevenExpectedPorts(t *testing.T) {
-	g := NewWithT(t)
-	ports := ContainerPorts()
-	g.Expect(ports).To(HaveLen(7))
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			node := &seiv1alpha1.SeiNode{Spec: tc.spec}
+			var svc, ctr []int32
+			for _, p := range ServicePorts(node) {
+				svc = append(svc, p.Port)
+			}
+			for _, p := range ContainerPorts(node) {
+				ctr = append(ctr, p.ContainerPort)
+			}
+			g.Expect(svc).To(ConsistOf(tc.want))
+			g.Expect(ctr).To(ConsistOf(tc.want))
+		})
+	}
 }
 
 // --- PVC generation ---
