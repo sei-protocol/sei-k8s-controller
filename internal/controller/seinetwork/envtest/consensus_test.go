@@ -110,6 +110,22 @@ func TestExecutionEngine_NetworkShapes(t *testing.T) {
 		c.Autobahn.EvmGovernance.AppliedUpgrades = names
 		return c
 	}
+	withStaking := func(selfDelegationSei int64, alloc *seiv1alpha1.AutobahnEvmAllocSpec) *seiv1alpha1.NetworkConsensusSpec {
+		c := withGovernance("30s")
+		c.Autobahn.EvmStaking = &seiv1alpha1.AutobahnEvmStakingSpec{SelfDelegationSei: selfDelegationSei}
+		c.Autobahn.EvmAlloc = alloc
+		return c
+	}
+	withAlloc := func(alloc *seiv1alpha1.AutobahnEvmAllocSpec) *seiv1alpha1.NetworkConsensusSpec {
+		return &seiv1alpha1.NetworkConsensusSpec{
+			ConsensusSpec: seiv1alpha1.ConsensusSpec{Engine: seiv1alpha1.ConsensusEngineAutobahn},
+			Autobahn:      &seiv1alpha1.AutobahnCeremonySpec{EvmChainID: new(int64(testEvmChainID)), EvmAlloc: alloc},
+		}
+	}
+	operatorFunded := func(sei int64) *seiv1alpha1.AutobahnEvmAllocSpec {
+		return &seiv1alpha1.AutobahnEvmAllocSpec{OperatorBalanceSei: new(sei)}
+	}
+	const evmAccount = "0x00000000000000000000000000000000000000aA"
 	cases := []struct {
 		name      string
 		engine    *seiv1alpha1.ExecutionEngineSpec
@@ -137,6 +153,52 @@ func TestExecutionEngine_NetworkShapes(t *testing.T) {
 		{name: "governance-repeated-upgrade", engine: evmOnly, consensus: withUpgrades("v6.3.0", "v6.3.0"), errorText: "appliedUpgrades must not repeat a name"},
 		{name: "governance-long-upgrade-name", engine: evmOnly, consensus: withUpgrades(strings.Repeat("v", 129)), errorText: "appliedUpgrades"},
 		{name: "governance-micro-unit", engine: evmOnly, consensus: withGovernance("5000000µs"), errorText: "votingPeriod"},
+		{name: "staking-evm-only", engine: evmOnly, consensus: withStaking(100, operatorFunded(1000))},
+		{name: "staking-exactly-funded", engine: evmOnly, consensus: withStaking(100, operatorFunded(100))},
+		{name: "staking-without-governance", engine: evmOnly, consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withStaking(100, operatorFunded(1000))
+			c.Autobahn.EvmGovernance = nil
+			return c
+		}(), errorText: "evmStaking requires evmGovernance"},
+		{name: "staking-without-alloc", engine: evmOnly, consensus: withStaking(100, nil), errorText: "evmStaking requires evmAlloc.operatorBalanceSei"},
+		{name: "staking-underfunded", engine: evmOnly, consensus: withStaking(100, operatorFunded(99)), errorText: "evmStaking requires evmAlloc.operatorBalanceSei"},
+		{name: "staking-accounts-only", engine: evmOnly, consensus: withStaking(100, &seiv1alpha1.AutobahnEvmAllocSpec{Accounts: []seiv1alpha1.AutobahnEvmAccount{{Address: evmAccount, BalanceSei: 1000}}}),
+			errorText: "evmStaking requires evmAlloc.operatorBalanceSei"},
+		{name: "staking-zero-self-delegation", engine: evmOnly, consensus: withStaking(0, operatorFunded(1000)), errorText: "selfDelegationSei"},
+		{name: "staking-short-unbonding", engine: evmOnly, consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withStaking(100, operatorFunded(1000))
+			c.Autobahn.EvmStaking.UnbondingTime = "500ms"
+			return c
+		}(), errorText: "unbondingTime must be between 1s and 1281023h"},
+		{name: "staking-params", engine: evmOnly, consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withStaking(100, operatorFunded(1000))
+			c.Autobahn.EvmStaking.UnbondingTime = "10m"
+			c.Autobahn.EvmStaking.MaxValidators = new(int32(4))
+			c.Autobahn.EvmStaking.MaxEntries = new(int32(3))
+			c.Autobahn.EvmStaking.CreateValidatorEnabled = new(true)
+			return c
+		}()},
+		{name: "staking-max-validators-above-cap", engine: evmOnly, consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withStaking(100, operatorFunded(1000))
+			c.Autobahn.EvmStaking.MaxValidators = new(int32(101))
+			return c
+		}(), errorText: "maxValidators"},
+		{name: "alloc-evm-only", engine: evmOnly, consensus: withAlloc(&seiv1alpha1.AutobahnEvmAllocSpec{Accounts: []seiv1alpha1.AutobahnEvmAccount{{Address: evmAccount, BalanceSei: 5}}})},
+		{name: "alloc-default-engine", consensus: withAlloc(operatorFunded(1)), errorText: "consensus.autobahn.evmAlloc requires executionEngine mode EvmOnly"},
+		{name: "alloc-funds-nothing", engine: evmOnly, consensus: withAlloc(&seiv1alpha1.AutobahnEvmAllocSpec{}), errorText: "evmAlloc must fund an account"},
+		{name: "alloc-bad-address", engine: evmOnly, consensus: withAlloc(&seiv1alpha1.AutobahnEvmAllocSpec{Accounts: []seiv1alpha1.AutobahnEvmAccount{{Address: "0x12", BalanceSei: 5}}}), errorText: "address"},
+		{name: "alloc-repeated-account", engine: evmOnly, consensus: withAlloc(&seiv1alpha1.AutobahnEvmAllocSpec{Accounts: []seiv1alpha1.AutobahnEvmAccount{{Address: evmAccount, BalanceSei: 5}, {Address: evmAccount, BalanceSei: 6}}}),
+			errorText: "Duplicate value"},
+		{name: "epoch-length-default-engine", consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withAlloc(nil)
+			c.Autobahn.EpochLength = new(int64(200))
+			return c
+		}()},
+		{name: "epoch-length-zero", engine: evmOnly, consensus: func() *seiv1alpha1.NetworkConsensusSpec {
+			c := withAlloc(nil)
+			c.Autobahn.EpochLength = new(int64(0))
+			return c
+		}(), errorText: "epochLength"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

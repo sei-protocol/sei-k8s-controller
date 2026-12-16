@@ -499,3 +499,122 @@ func TestAssembler_UploadAutobahnConfig_UsesIdentityManifests(t *testing.T) {
 		t.Error("nothing may be uploaded when an identity is missing its autobahn section")
 	}
 }
+
+func TestAssembler_UploadAutobahnConfig_EvmStakingUsesOperatorKeys(t *testing.T) {
+	mock := newMockS3Uploader()
+	a := NewGenesisAssembler(t.TempDir(), "my-bucket", "us-west-2", "test-chain-1", nil, mockUploaderFactory(mock))
+	pub := func(prefix, b string) string { return prefix + ":ed25519:public:" + strings.Repeat(b, 32) }
+	identities := map[string]identityManifest{
+		"val-0": {Autobahn: &autobahnIdentity{ValidatorPubKey: pub("validator", "aa"), NodePubKey: pub("node", "bb"), AutobahnAddress: "val-0-0.val-0.ns.svc.cluster.local:26656", EVMRPCURL: "ws://val-0-0.val-0.ns.svc.cluster.local:8546", EVMVoter: "0x00000000000000000000000000000000000000AA"}},
+		"val-1": {Autobahn: &autobahnIdentity{ValidatorPubKey: pub("validator", "cc"), NodePubKey: pub("node", "dd"), AutobahnAddress: "val-1-0.val-1.ns.svc.cluster.local:26656", EVMRPCURL: "ws://val-1-0.val-1.ns.svc.cluster.local:8546"}},
+	}
+	staking := &AutobahnConfigOverrides{
+		EvmChainID:    testEvmChainID,
+		EvmGovernance: &AutobahnEvmGovernanceOverrides{VotingPeriod: "30s"},
+		EvmStaking:    &AutobahnEvmStakingOverrides{SelfDelegationSei: 100},
+		EvmAlloc:      &AutobahnEvmAllocOverrides{OperatorBalanceSei: 1000},
+	}
+	allocOnly := &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{OperatorBalanceSei: 1}}
+
+	// An operator balance names every validator's operator key, so an identity
+	// without one fails the ceremony whether or not governance is on.
+	for name, overrides := range map[string]*AutobahnConfigOverrides{"staking": staking, "alloc only": allocOnly} {
+		err := a.uploadAutobahnConfig(context.Background(), []string{"val-0", "val-1"}, identities, overrides)
+		if err == nil || !strings.Contains(err.Error(), "val-1") || !strings.Contains(err.Error(), "evm_voter") {
+			t.Fatalf("%s: expected an error naming val-1's missing evm_voter, got %v", name, err)
+		}
+	}
+	if len(mock.uploads) != 0 {
+		t.Fatal("nothing may be uploaded when an operator key is missing")
+	}
+
+	identities["val-1"].Autobahn.EVMVoter = "0x00000000000000000000000000000000000000bb"
+	if err := a.uploadAutobahnConfig(context.Background(), []string{"val-0", "val-1"}, identities, staking); err != nil {
+		t.Fatalf("uploadAutobahnConfig with staking: %v", err)
+	}
+	var cfg autobahnFileConfig
+	if err := json.Unmarshal(mock.uploads["my-bucket/test-chain-1/autobahn.json"], &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EVMStaking == nil {
+		t.Fatal("evm_staking missing")
+	}
+	for i, v := range cfg.Validators {
+		voter := identities[[]string{"val-0", "val-1"}[i]].Autobahn.EVMVoter
+		if v.EVMStake == nil || v.EVMStake.Operator != voter || v.EVMVoter != voter {
+			t.Errorf("validator %d: evm_voter %q, evm_stake %+v, want both to name %s", i, v.EVMVoter, v.EVMStake, voter)
+		}
+		if cfg.EVMAlloc[voter] != "0x3635c9adc5dea00000" {
+			t.Errorf("evm_alloc[%s] = %q, want 1000 SEI", voter, cfg.EVMAlloc[voter])
+		}
+	}
+}
+
+func TestAssembler_ApplyAutobahnGenesisParams(t *testing.T) {
+	homeDir := t.TempDir()
+	genFile := genesisWithAppState(t, homeDir, `{}`)
+	a := NewGenesisAssembler(homeDir, "b", "r", "test-chain-1", nil, nil)
+
+	before, err := os.ReadFile(genFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyAutobahnGenesisParams(0); err != nil {
+		t.Fatalf("applyAutobahnGenesisParams(0): %v", err)
+	}
+	if after, _ := os.ReadFile(genFile); !bytes.Equal(before, after) {
+		t.Fatal("a zero epoch length must leave genesis.json untouched")
+	}
+
+	readAutobahn := func() map[string]json.RawMessage {
+		t.Helper()
+		data, err := os.ReadFile(genFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			ChainID  string                     `json:"chain_id"`
+			Autobahn map[string]json.RawMessage `json:"autobahn"`
+		}
+		if err := json.Unmarshal(data, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.ChainID == "" {
+			t.Error("chain_id must survive the edit")
+		}
+		return doc.Autobahn
+	}
+
+	if err := a.applyAutobahnGenesisParams(200); err != nil {
+		t.Fatalf("applyAutobahnGenesisParams: %v", err)
+	}
+	// seid's jsonutil.Uint64 reads a decimal string, not a JSON number.
+	if got := string(readAutobahn()["epoch_length"]); got != `"200"` {
+		t.Errorf("autobahn.epoch_length = %s, want \"200\"", got)
+	}
+
+	// A key already in the autobahn object survives, and epoch_length is replaced.
+	data, err := os.ReadFile(genFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["autobahn"] = json.RawMessage(`{"road_interval":"150ms","epoch_length":"5"}`)
+	data, err = json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(genFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.applyAutobahnGenesisParams(300); err != nil {
+		t.Fatalf("applyAutobahnGenesisParams: %v", err)
+	}
+	got := readAutobahn()
+	if string(got["epoch_length"]) != `"300"` || string(got["road_interval"]) != `"150ms"` {
+		t.Errorf("autobahn = %v, want road_interval kept and epoch_length 300", got)
+	}
+}

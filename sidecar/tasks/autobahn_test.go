@@ -312,3 +312,164 @@ func TestBuildAutobahnConfig_EvmGovernance(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildAutobahnConfig_EvmStakingAndAlloc(t *testing.T) {
+	operatorA := "0x00000000000000000000000000000000000000aA"
+	operatorB := "0x00000000000000000000000000000000000000bB"
+	account := "0x00000000000000000000000000000000000000cc"
+	validators := func(withVoters bool, a, b string) []autobahnValidator {
+		vs := []autobahnValidator{
+			{ValidatorKey: "validator:ed25519:public:aa", NodeKey: "node:ed25519:public:bb", Address: "a:26656", EVMRPC: "ws://a:8546", Operator: a},
+			{ValidatorKey: "validator:ed25519:public:cc", NodeKey: "node:ed25519:public:dd", Address: "b:26656", EVMRPC: "ws://b:8546", Operator: b},
+		}
+		if withVoters {
+			vs[0].EVMVoter, vs[1].EVMVoter = a, b
+		}
+		return vs
+	}
+	gov := &AutobahnEvmGovernanceOverrides{VotingPeriod: "30s"}
+	staked := func(staking *AutobahnEvmStakingOverrides, alloc *AutobahnEvmAllocOverrides) *AutobahnConfigOverrides {
+		return &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: staking, EvmAlloc: alloc}
+	}
+	compact := func(t *testing.T, raw json.RawMessage) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, raw); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	type rendered struct {
+		Validators []map[string]json.RawMessage `json:"validators"`
+		EVMStaking json.RawMessage              `json:"evm_staking"`
+		EVMAlloc   json.RawMessage              `json:"evm_alloc"`
+	}
+	render := func(t *testing.T, vs []autobahnValidator, o *AutobahnConfigOverrides) rendered {
+		t.Helper()
+		data, err := buildAutobahnConfig(vs, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got rendered
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("default params", func(t *testing.T) {
+		// gen-autobahn-config --evm-staking-self-delegation-sei 100 writes an
+		// empty evm_staking, so seid applies staking.DefaultParams.
+		got := render(t, validators(true, operatorA, operatorB), staked(
+			&AutobahnEvmStakingOverrides{SelfDelegationSei: 100},
+			&AutobahnEvmAllocOverrides{OperatorBalanceSei: 1000, Accounts: []AutobahnEvmAccountOverride{{Address: account, BalanceSei: 5}}},
+		))
+		if s := compact(t, got.EVMStaking); s != `{}` {
+			t.Errorf("evm_staking = %s, want {}", s)
+		}
+		wantStakes := []string{
+			`{"operator":"0x00000000000000000000000000000000000000AA","self_delegation":"0x56bc75e2d63100000","min_self_delegation":"0xde0b6b3a7640000"}`,
+			`{"operator":"0x00000000000000000000000000000000000000bb","self_delegation":"0x56bc75e2d63100000","min_self_delegation":"0xde0b6b3a7640000"}`,
+		}
+		for i, v := range got.Validators {
+			if s := compact(t, v["evm_stake"]); s != wantStakes[i] {
+				t.Errorf("validator %d evm_stake = %s, want %s", i, s, wantStakes[i])
+			}
+			if _, ok := v["Operator"]; ok {
+				t.Errorf("validator %d writes its operator as a field of its own", i)
+			}
+		}
+		var alloc map[string]string
+		if err := json.Unmarshal(got.EVMAlloc, &alloc); err != nil {
+			t.Fatal(err)
+		}
+		wantAlloc := map[string]string{
+			"0x00000000000000000000000000000000000000AA": "0x3635c9adc5dea00000",
+			"0x00000000000000000000000000000000000000bb": "0x3635c9adc5dea00000",
+			"0x00000000000000000000000000000000000000cc": "0x4563918244f40000",
+		}
+		if len(alloc) != len(wantAlloc) {
+			t.Errorf("evm_alloc = %v, want %v", alloc, wantAlloc)
+		}
+		for addr, balance := range wantAlloc {
+			if alloc[addr] != balance {
+				t.Errorf("evm_alloc[%s] = %q, want %q", addr, alloc[addr], balance)
+			}
+		}
+	})
+
+	t.Run("param overrides", func(t *testing.T) {
+		maxEntries := uint32(3)
+		enabled := true
+		got := render(t, validators(true, operatorA, operatorB), staked(
+			&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, UnbondingTime: "10m", MaxEntries: &maxEntries, CreateValidatorEnabled: &enabled},
+			&AutobahnEvmAllocOverrides{OperatorBalanceSei: 100},
+		))
+		want := `{"params":{"unbonding_time":"10m0s","max_validators":35,"max_entries":3,"max_voting_power_ratio":"0x2c68af0bb140000","max_voting_power_enforcement_threshold":"0xf4240","create_validator_enabled":true}}`
+		if s := compact(t, got.EVMStaking); s != want {
+			t.Errorf("evm_staking =\n%s\nwant\n%s", s, want)
+		}
+	})
+
+	t.Run("alloc without staking or governance", func(t *testing.T) {
+		got := render(t, validators(false, operatorA, operatorB), &AutobahnConfigOverrides{
+			EvmChainID: testEvmChainID,
+			EvmAlloc:   &AutobahnEvmAllocOverrides{OperatorBalanceSei: 1},
+		})
+		if got.EVMStaking != nil {
+			t.Errorf("evm_staking = %s, want absent", got.EVMStaking)
+		}
+		for i, v := range got.Validators {
+			if _, ok := v["evm_voter"]; ok {
+				t.Errorf("validator %d has evm_voter without evm_governance", i)
+			}
+			if _, ok := v["evm_stake"]; ok {
+				t.Errorf("validator %d has evm_stake without evm_staking", i)
+			}
+		}
+		if s := compact(t, got.EVMAlloc); !strings.Contains(s, `"0x00000000000000000000000000000000000000AA":"0xde0b6b3a7640000"`) {
+			t.Errorf("evm_alloc = %s, want operator A funded with 1 SEI", s)
+		}
+	})
+
+	t.Run("accounts only", func(t *testing.T) {
+		got := render(t, validators(false, "", ""), &AutobahnConfigOverrides{
+			EvmChainID: testEvmChainID,
+			EvmAlloc:   &AutobahnEvmAllocOverrides{Accounts: []AutobahnEvmAccountOverride{{Address: account, BalanceSei: 5}}},
+		})
+		if s := compact(t, got.EVMAlloc); s != `{"0x00000000000000000000000000000000000000cc":"0x4563918244f40000"}` {
+			t.Errorf("evm_alloc = %s", s)
+		}
+	})
+
+	two := uint32(2)
+	one := uint32(1)
+	zero := uint32(0)
+	funded := &AutobahnEvmAllocOverrides{OperatorBalanceSei: 1000}
+	for name, tc := range map[string]struct {
+		validators []autobahnValidator
+		overrides  *AutobahnConfigOverrides
+		wantErr    string
+	}{
+		"staking without governance": {validators(false, operatorA, operatorB), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmStaking: &AutobahnEvmStakingOverrides{SelfDelegationSei: 100}, EvmAlloc: funded}, "needs evm_governance"},
+		"staking without alloc":      {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100}, nil), "operator balance of at least the 100 SEI"},
+		"operator balance too low":   {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100}, &AutobahnEvmAllocOverrides{OperatorBalanceSei: 99}), "got 99 SEI"},
+		"zero self-delegation":       {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{}, funded), "at least 1 SEI"},
+		"missing operator":           {validators(false, operatorA, ""), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: funded}, "operator: missing"},
+		"shared operator":            {validators(false, operatorA, strings.ToLower(operatorA)), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: funded}, "shared with another validator"},
+		"committee over max":         {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, MaxValidators: &one}, funded), "exceed evm_staking max_validators 1"},
+		"max validators above cap":   {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, MaxValidators: new(uint32(101))}, funded), "max_validators must be in"},
+		"zero max entries":           {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, MaxValidators: &two, MaxEntries: &zero}, funded), "max_entries must be positive"},
+		"unbonding below floor":      {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, UnbondingTime: "500ms"}, funded), "unbonding time 500ms must be in"},
+		"unparseable unbonding":      {validators(true, operatorA, operatorB), staked(&AutobahnEvmStakingOverrides{SelfDelegationSei: 100, UnbondingTime: "soon"}, funded), "unbonding time"},
+		"alloc funds nothing":        {validators(false, operatorA, operatorB), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{}}, "funds no account"},
+		"account is an operator":     {validators(false, operatorA, operatorB), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{OperatorBalanceSei: 1, Accounts: []AutobahnEvmAccountOverride{{Address: strings.ToLower(operatorB), BalanceSei: 1}}}}, "is also the operator of validator"},
+		"repeated account":           {validators(false, "", ""), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{Accounts: []AutobahnEvmAccountOverride{{Address: account, BalanceSei: 1}, {Address: strings.ToUpper(account[2:]), BalanceSei: 1}}}}, "is also evm_alloc account 0"},
+		"non-address account":        {validators(false, "", ""), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{Accounts: []AutobahnEvmAccountOverride{{Address: "0x12", BalanceSei: 1}}}}, "is not an address"},
+		"zero account balance":       {validators(false, "", ""), &AutobahnConfigOverrides{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocOverrides{Accounts: []AutobahnEvmAccountOverride{{Address: account}}}}, "at least 1 SEI"},
+	} {
+		if _, err := buildAutobahnConfig(tc.validators, tc.overrides); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: error %v, want substring %q", name, err, tc.wantErr)
+		}
+	}
+}

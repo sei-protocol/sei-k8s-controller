@@ -11,11 +11,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/sei-protocol/sei-chain/sei-cosmos/crypto/keyring"
@@ -53,13 +55,25 @@ type autobahnIdentity struct {
 	EVMVoter        string `json:"evm_voter,omitempty"`
 }
 
-// autobahnValidator matches config.AutobahnValidator's JSON.
+// autobahnValidator matches config.AutobahnValidator's JSON. Operator is the
+// EVM address of the validator's operator key, which evm_alloc funds and
+// evm_stake names; it is not written as a field of its own.
 type autobahnValidator struct {
-	ValidatorKey string `json:"validator_key"`
-	NodeKey      string `json:"node_key"`
-	Address      string `json:"address"`
-	EVMRPC       string `json:"evmrpc"`
-	EVMVoter     string `json:"evm_voter,omitempty"`
+	ValidatorKey string            `json:"validator_key"`
+	NodeKey      string            `json:"node_key"`
+	Address      string            `json:"address"`
+	EVMRPC       string            `json:"evmrpc"`
+	EVMVoter     string            `json:"evm_voter,omitempty"`
+	EVMStake     *autobahnEVMStake `json:"evm_stake,omitempty"`
+	Operator     string            `json:"-"`
+}
+
+// autobahnEVMStake matches config.EVMGenesisStake's JSON: amounts are wei,
+// written as hex strings.
+type autobahnEVMStake struct {
+	Operator          string `json:"operator"`
+	SelfDelegation    string `json:"self_delegation"`
+	MinSelfDelegation string `json:"min_self_delegation"`
 }
 
 // autobahnBlockDBConfig matches config.AutobahnBlockDBConfig's JSON.
@@ -84,6 +98,26 @@ type autobahnFileConfig struct {
 	DialInterval       string                 `json:"dial_interval"`
 	BlockDB            autobahnBlockDBConfig  `json:"block_db"`
 	EVMGovernance      *autobahnEVMGovernance `json:"evm_governance,omitempty"`
+	EVMStaking         *autobahnEVMStaking    `json:"evm_staking,omitempty"`
+	EVMAlloc           map[string]string      `json:"evm_alloc,omitempty"`
+}
+
+// autobahnEVMStaking matches config.EVMStaking's JSON. Nil Params leaves the
+// staking precompile's defaults in force.
+type autobahnEVMStaking struct {
+	Params *autobahnEVMStakingParams `json:"params,omitempty"`
+}
+
+// autobahnEVMStakingParams matches config.EVMStakingParams's JSON:
+// unbonding_time is a duration string, and the ratio (1e18-scaled) and
+// threshold are hex strings.
+type autobahnEVMStakingParams struct {
+	UnbondingTime                      string `json:"unbonding_time"`
+	MaxValidators                      uint32 `json:"max_validators"`
+	MaxEntries                         uint32 `json:"max_entries"`
+	MaxVotingPowerRatio                string `json:"max_voting_power_ratio"`
+	MaxVotingPowerEnforcementThreshold string `json:"max_voting_power_enforcement_threshold"`
+	CreateValidatorEnabled             bool   `json:"create_validator_enabled,omitempty"`
 }
 
 // autobahnEVMGovernance matches config.EVMGovernance's JSON.
@@ -315,9 +349,10 @@ func checkRPCURL(s string) error {
 // the ceiling the producer clamps max_txs_per_block to.
 const autobahnProtocolMaxTxsPerBlock = 2_000
 
-// AutobahnConfigOverrides sets values in the rendered autobahn.json.
-// EvmChainID is its evm_chain_id and is required; any other field left unset
-// keeps the gen-autobahn-config default.
+// AutobahnConfigOverrides sets values in the rendered autobahn.json, except
+// EpochLength, which is genesis.json's autobahn.epoch_length. EvmChainID is
+// evm_chain_id and is required; any other field left unset keeps the
+// gen-autobahn-config or seid default.
 type AutobahnConfigOverrides struct {
 	EvmChainID       uint64                          `json:"evmChainId"`
 	BlockInterval    string                          `json:"blockInterval,omitempty"`
@@ -325,6 +360,36 @@ type AutobahnConfigOverrides struct {
 	MaxTxsPerBlock   *int64                          `json:"maxTxsPerBlock,omitempty"`
 	EnableEvmProxy   *bool                           `json:"enableEvmProxy,omitempty"`
 	EvmGovernance    *AutobahnEvmGovernanceOverrides `json:"evmGovernance,omitempty"`
+	EvmStaking       *AutobahnEvmStakingOverrides    `json:"evmStaking,omitempty"`
+	EvmAlloc         *AutobahnEvmAllocOverrides      `json:"evmAlloc,omitempty"`
+	EpochLength      uint64                          `json:"epochLength,omitempty"`
+}
+
+// AutobahnEvmStakingOverrides enables evm_staking as gen-autobahn-config's
+// --evm-staking-self-delegation-sei does: every validator's operator
+// self-delegates SelfDelegationSei whole SEI, with a 1 SEI minimum. The other
+// fields replace one staking default each; when any is set the assembler
+// writes the full params object.
+type AutobahnEvmStakingOverrides struct {
+	SelfDelegationSei      uint64  `json:"selfDelegationSei"`
+	UnbondingTime          string  `json:"unbondingTime,omitempty"`
+	MaxValidators          *uint32 `json:"maxValidators,omitempty"`
+	MaxEntries             *uint32 `json:"maxEntries,omitempty"`
+	CreateValidatorEnabled *bool   `json:"createValidatorEnabled,omitempty"`
+}
+
+// AutobahnEvmAllocOverrides is evm_alloc: OperatorBalanceSei whole SEI for
+// every validator's operator, plus each of Accounts.
+type AutobahnEvmAllocOverrides struct {
+	OperatorBalanceSei uint64                       `json:"operatorBalanceSei,omitempty"`
+	Accounts           []AutobahnEvmAccountOverride `json:"accounts,omitempty"`
+}
+
+// AutobahnEvmAccountOverride is one evm_alloc account and its balance in
+// whole SEI.
+type AutobahnEvmAccountOverride struct {
+	Address    string `json:"address"`
+	BalanceSei uint64 `json:"balanceSei"`
 }
 
 // AutobahnEvmGovernanceOverrides enables evm_governance as
@@ -417,17 +482,195 @@ func checkAutobahnVoters(validators []autobahnValidator, governance bool) error 
 	return nil
 }
 
-// buildAutobahnConfig renders autobahn.json for the given validators as
-// `seid tendermint gen-autobahn-config <dirs> --evm-chain-id <id> --output
-// autobahn.json` does with its other flags at their defaults: 2000 txs/block,
-// empty blocks off, 400ms blocks, 1500ms view timeout, 10s dial interval,
-// state persisted under data/autobahn with a 30s BlockDB retention,
-// enable_evm_proxy absent so the provider's Or(true) applies, and no
-// evm_governance. Overrides must carry the chain ID; the defaults they name
-// are replaced, checked against the provider's AutobahnFileConfig.Validate
-// bounds. An EvmGovernance override requires an evm_voter on every validator,
-// and its absence forbids one. Validators keep the order given, which is the
-// ceremony's ordinal order.
+// Staking defaults (staking.DefaultParams) and the bounds params.Staking.Validate
+// puts on them, written in full when an override names any staking param.
+const (
+	autobahnDefaultUnbondingTime        = 21 * 24 * time.Hour
+	autobahnDefaultMaxValidators uint32 = 35
+	autobahnDefaultMaxEntries    uint32 = 7
+	autobahnMinUnbondingTime            = time.Second
+	autobahnMaxUnbondingTime            = time.Duration(1 << 62)
+	autobahnMaxBondedValidators  uint32 = 100
+)
+
+var (
+	// weiPerSei is the wei in one SEI.
+	weiPerSei                                         = big.NewInt(1_000_000_000_000_000_000)
+	autobahnDefaultMaxVotingPowerRatio                = big.NewInt(200_000_000_000_000_000)
+	autobahnDefaultMaxVotingPowerEnforcementThreshold = big.NewInt(1_000_000)
+)
+
+// seiToWeiHex returns sei whole SEI as wei in the hex encoding evm_stake and
+// evm_alloc amounts use.
+func seiToWeiHex(sei uint64) string {
+	return hexutil.EncodeBig(new(big.Int).Mul(new(big.Int).SetUint64(sei), weiPerSei))
+}
+
+// buildAutobahnEVMStaking returns evm_staking for a committee of the given
+// size: no params, as gen-autobahn-config writes, unless o names one, and then
+// the staking defaults for the rest. max_validators must cover the committee,
+// since staking refuses a genesis that leaves a validator unbonded.
+func buildAutobahnEVMStaking(o *AutobahnEvmStakingOverrides, committee int) (*autobahnEVMStaking, error) {
+	if o.SelfDelegationSei == 0 {
+		return nil, fmt.Errorf("autobahn: evm_staking self-delegation must be at least 1 SEI")
+	}
+	params := autobahnEVMStakingParams{
+		UnbondingTime:                      autobahnDefaultUnbondingTime.String(),
+		MaxValidators:                      autobahnDefaultMaxValidators,
+		MaxEntries:                         autobahnDefaultMaxEntries,
+		MaxVotingPowerRatio:                hexutil.EncodeBig(autobahnDefaultMaxVotingPowerRatio),
+		MaxVotingPowerEnforcementThreshold: hexutil.EncodeBig(autobahnDefaultMaxVotingPowerEnforcementThreshold),
+	}
+	if o.UnbondingTime != "" {
+		d, err := time.ParseDuration(o.UnbondingTime)
+		if err != nil {
+			return nil, fmt.Errorf("autobahn: evm_staking unbonding time %q: %w", o.UnbondingTime, err)
+		}
+		if d < autobahnMinUnbondingTime || d > autobahnMaxUnbondingTime {
+			return nil, fmt.Errorf("autobahn: evm_staking unbonding time %s must be in [%s, %s]", d, autobahnMinUnbondingTime, autobahnMaxUnbondingTime)
+		}
+		params.UnbondingTime = d.String()
+	}
+	if o.MaxValidators != nil {
+		if *o.MaxValidators == 0 || *o.MaxValidators > autobahnMaxBondedValidators {
+			return nil, fmt.Errorf("autobahn: evm_staking max_validators must be in [1, %d], got %d", autobahnMaxBondedValidators, *o.MaxValidators)
+		}
+		params.MaxValidators = *o.MaxValidators
+	}
+	if o.MaxEntries != nil {
+		if *o.MaxEntries == 0 {
+			return nil, fmt.Errorf("autobahn: evm_staking max_entries must be positive")
+		}
+		params.MaxEntries = *o.MaxEntries
+	}
+	if o.CreateValidatorEnabled != nil {
+		params.CreateValidatorEnabled = *o.CreateValidatorEnabled
+	}
+	if committee > int(params.MaxValidators) {
+		return nil, fmt.Errorf("autobahn: %d validators exceed evm_staking max_validators %d; staking must bond every validator at the first block", committee, params.MaxValidators)
+	}
+	if o.UnbondingTime == "" && o.MaxValidators == nil && o.MaxEntries == nil && o.CreateValidatorEnabled == nil {
+		return &autobahnEVMStaking{}, nil
+	}
+	return &autobahnEVMStaking{Params: &params}, nil
+}
+
+// checkAutobahnOperators requires every validator to have a distinct valid
+// operator address.
+func checkAutobahnOperators(validators []autobahnValidator) error {
+	seen := make(map[common.Address]bool, len(validators))
+	for _, v := range validators {
+		if err := checkEVMVoter(v.Operator); err != nil {
+			return fmt.Errorf("autobahn: validator %s operator: %w", v.ValidatorKey, err)
+		}
+		addr := common.HexToAddress(v.Operator)
+		if seen[addr] {
+			return fmt.Errorf("autobahn: validator %s operator %s is shared with another validator", v.ValidatorKey, addr.Hex())
+		}
+		seen[addr] = true
+	}
+	return nil
+}
+
+// withAutobahnEVMStakes returns a copy of validators in which each operator
+// self-delegates selfDelegationSei whole SEI, with gen-autobahn-config's 1 SEI
+// minimum self-delegation.
+func withAutobahnEVMStakes(validators []autobahnValidator, selfDelegationSei uint64) []autobahnValidator {
+	staked := slices.Clone(validators)
+	for i := range staked {
+		staked[i].EVMStake = &autobahnEVMStake{
+			Operator:          common.HexToAddress(staked[i].Operator).Hex(),
+			SelfDelegation:    seiToWeiHex(selfDelegationSei),
+			MinSelfDelegation: seiToWeiHex(1),
+		}
+	}
+	return staked
+}
+
+// buildAutobahnEVMAlloc returns evm_alloc: o.OperatorBalanceSei for each
+// validator's operator and each of o.Accounts. An account may neither repeat
+// nor be an operator, and the alloc must fund at least one account, as seid
+// requires.
+func buildAutobahnEVMAlloc(validators []autobahnValidator, o *AutobahnEvmAllocOverrides) (map[string]string, error) {
+	alloc := make(map[string]string, len(validators)+len(o.Accounts))
+	holder := make(map[common.Address]string, len(validators)+len(o.Accounts))
+	if o.OperatorBalanceSei > 0 {
+		for _, v := range validators {
+			addr := common.HexToAddress(v.Operator)
+			alloc[addr.Hex()] = seiToWeiHex(o.OperatorBalanceSei)
+			holder[addr] = "the operator of validator " + v.ValidatorKey
+		}
+	}
+	for i, account := range o.Accounts {
+		if !common.IsHexAddress(account.Address) {
+			return nil, fmt.Errorf("autobahn: evm_alloc account %d: %q is not an address", i, account.Address)
+		}
+		if account.BalanceSei == 0 {
+			return nil, fmt.Errorf("autobahn: evm_alloc account %s: balance must be at least 1 SEI", account.Address)
+		}
+		addr := common.HexToAddress(account.Address)
+		if prev, ok := holder[addr]; ok {
+			return nil, fmt.Errorf("autobahn: evm_alloc account %s is also %s", addr.Hex(), prev)
+		}
+		alloc[addr.Hex()] = seiToWeiHex(account.BalanceSei)
+		holder[addr] = fmt.Sprintf("evm_alloc account %d", i)
+	}
+	if len(alloc) == 0 {
+		return nil, fmt.Errorf("autobahn: evm_alloc funds no account")
+	}
+	return alloc, nil
+}
+
+// applyAutobahnEVMStakingAndAlloc writes overrides' evm_staking, the evm_stake
+// of each of cfg's validators, and evm_alloc into cfg. Staking needs
+// evm_governance and an operator balance that pays each self-delegation, the
+// checks seid applies before it starts the chain.
+func applyAutobahnEVMStakingAndAlloc(cfg *autobahnFileConfig, overrides *AutobahnConfigOverrides) error {
+	staking, alloc := overrides.EvmStaking, overrides.EvmAlloc
+	var operatorBalanceSei uint64
+	if alloc != nil {
+		operatorBalanceSei = alloc.OperatorBalanceSei
+	}
+	if staking != nil || operatorBalanceSei > 0 {
+		if err := checkAutobahnOperators(cfg.Validators); err != nil {
+			return err
+		}
+	}
+	if staking != nil {
+		if cfg.EVMGovernance == nil {
+			return fmt.Errorf("autobahn: evm_staking needs evm_governance")
+		}
+		evmStaking, err := buildAutobahnEVMStaking(staking, len(cfg.Validators))
+		if err != nil {
+			return err
+		}
+		if operatorBalanceSei < staking.SelfDelegationSei {
+			return fmt.Errorf("autobahn: evm_staking needs an evm_alloc operator balance of at least the %d SEI self-delegation, got %d SEI", staking.SelfDelegationSei, operatorBalanceSei)
+		}
+		cfg.EVMStaking = evmStaking
+		cfg.Validators = withAutobahnEVMStakes(cfg.Validators, staking.SelfDelegationSei)
+	}
+	if alloc != nil {
+		evmAlloc, err := buildAutobahnEVMAlloc(cfg.Validators, alloc)
+		if err != nil {
+			return err
+		}
+		cfg.EVMAlloc = evmAlloc
+	}
+	return nil
+}
+
+// buildAutobahnConfig renders autobahn.json for the given validators, in the
+// order given, which is the ceremony's ordinal order. With only the chain ID
+// in overrides, it writes what `seid tendermint gen-autobahn-config <dirs>
+// --evm-chain-id <id>` writes with its other flags at their defaults: 2000
+// txs/block, empty blocks off, 400ms blocks, 1500ms view timeout, 10s dial
+// interval, state under data/autobahn with a 30s BlockDB retention, and no
+// enable_evm_proxy, evm_governance, evm_staking or evm_alloc. Every other
+// override replaces one of those defaults and is checked against the bounds
+// seid applies. EvmGovernance needs an evm_voter on every validator and
+// forbids one without it; EvmStaking and an operator balance need an operator
+// on every validator.
 func buildAutobahnConfig(validators []autobahnValidator, overrides *AutobahnConfigOverrides) ([]byte, error) {
 	if len(validators) == 0 {
 		return nil, fmt.Errorf("autobahn: no validators")
@@ -477,6 +720,9 @@ func buildAutobahnConfig(validators []autobahnValidator, overrides *AutobahnConf
 		cfg.EVMGovernance = governance
 	}
 	if err := checkAutobahnVoters(validators, cfg.EVMGovernance != nil); err != nil {
+		return nil, err
+	}
+	if err := applyAutobahnEVMStakingAndAlloc(&cfg, overrides); err != nil {
 		return nil, err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")

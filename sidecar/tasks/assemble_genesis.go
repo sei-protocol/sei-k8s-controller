@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	tmcfg "github.com/sei-protocol/sei-chain/sei-tendermint/config"
 	tmtypes "github.com/sei-protocol/sei-chain/sei-tendermint/types"
@@ -196,6 +197,12 @@ func (a *GenesisAssembler) Handler() engine.TaskHandler {
 
 		if err := a.populateGenesisValidators(); err != nil {
 			return nil, err
+		}
+
+		if cfg.Autobahn && cfg.AutobahnConfig != nil {
+			if err := a.applyAutobahnGenesisParams(cfg.AutobahnConfig.EpochLength); err != nil {
+				return nil, err
+			}
 		}
 
 		identities, err := a.downloadIdentities(ctx, nodes)
@@ -717,6 +724,53 @@ func (a *GenesisAssembler) applyConsensusParams(params json.RawMessage) error {
 	return nil
 }
 
+// applyAutobahnGenesisParams sets epoch_length in genesis.json's top-level
+// autobahn object, the road blocks per Autobahn epoch; zero leaves the file
+// alone. It edits the raw document and runs after populateGenesisValidators,
+// because the sidecar's GenesisDoc predates that key and drops it on export.
+func (a *GenesisAssembler) applyAutobahnGenesisParams(epochLength uint64) error {
+	if epochLength == 0 {
+		return nil
+	}
+
+	genFile := filepath.Join(a.homeDir, "config", "genesis.json")
+	data, err := os.ReadFile(genFile)
+	if err != nil {
+		return fmt.Errorf("assemble-genesis: reading genesis for autobahn params: %w", err)
+	}
+
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("assemble-genesis: parsing genesis for autobahn params: %w", err)
+	}
+
+	params := map[string]json.RawMessage{}
+	if existing, ok := doc["autobahn"]; ok && string(existing) != "null" {
+		if err := json.Unmarshal(existing, &params); err != nil {
+			return fmt.Errorf("assemble-genesis: parsing genesis autobahn: %w", err)
+		}
+	}
+	// seid reads epoch_length as a decimal string (jsonutil.Uint64).
+	params["epoch_length"] = json.RawMessage(strconv.Quote(strconv.FormatUint(epochLength, 10)))
+
+	merged, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("assemble-genesis: marshaling genesis autobahn: %w", err)
+	}
+	doc["autobahn"] = merged
+
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("assemble-genesis: marshaling genesis after autobahn params: %w", err)
+	}
+	if err := os.WriteFile(genFile, out, 0o600); err != nil {
+		return fmt.Errorf("assemble-genesis: writing genesis after autobahn params: %w", err)
+	}
+
+	assembleLog.Info("applied genesis autobahn params", "epochLength", epochLength)
+	return nil
+}
+
 // deepMergeJSON merges patch into dst: nested objects on both sides recurse,
 // any other value replaces. A null anywhere in patch is rejected because
 // consensus_params has no key for which null is a meaningful value.
@@ -777,6 +831,17 @@ func (a *GenesisAssembler) downloadIdentities(ctx context.Context, nodes []strin
 	return identities, nil
 }
 
+// autobahnNeedsOperators reports whether overrides name each validator's
+// operator key: as its evm_voter, its evm_stake operator, or an evm_alloc
+// account.
+func autobahnNeedsOperators(overrides *AutobahnConfigOverrides) bool {
+	if overrides == nil {
+		return false
+	}
+	return overrides.EvmGovernance != nil || overrides.EvmStaking != nil ||
+		(overrides.EvmAlloc != nil && overrides.EvmAlloc.OperatorBalanceSei > 0)
+}
+
 // uploadAutobahnConfig generates autobahn.json from the validators' identity
 // manifests and uploads it to <chainID>/autobahn.json. It runs before
 // uploadGenesis so a node that sees genesis.json can rely on autobahn.json
@@ -793,11 +858,12 @@ func (a *GenesisAssembler) uploadAutobahnConfig(ctx context.Context, nodes []str
 			NodeKey:      id.NodePubKey,
 			Address:      id.AutobahnAddress,
 			EVMRPC:       id.EVMRPCURL,
+			Operator:     id.EVMVoter,
+		}
+		if autobahnNeedsOperators(overrides) && id.EVMVoter == "" {
+			return fmt.Errorf("assemble-genesis: autobahn: validator %s: identity.json has no evm_voter; its sidecar predates EVM governance", nodeName)
 		}
 		if overrides != nil && overrides.EvmGovernance != nil {
-			if id.EVMVoter == "" {
-				return fmt.Errorf("assemble-genesis: autobahn: validator %s: identity.json has no evm_voter; its sidecar predates EVM governance", nodeName)
-			}
 			validator.EVMVoter = id.EVMVoter
 		}
 		validators = append(validators, validator)

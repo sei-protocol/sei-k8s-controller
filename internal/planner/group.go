@@ -75,6 +75,33 @@ func (p *genesisGroupPlanner) BuildPlan(
 			}
 			assembleParams.AutobahnConfig.EvmGovernance = gov
 		}
+		if s := ab.EvmStaking; s != nil {
+			staking := &sidecar.AutobahnEvmStakingParams{
+				SelfDelegationSei:      uint64(s.SelfDelegationSei),
+				UnbondingTime:          s.UnbondingTime,
+				CreateValidatorEnabled: s.CreateValidatorEnabled,
+			}
+			if s.MaxValidators != nil {
+				staking.MaxValidators = new(uint32(*s.MaxValidators))
+			}
+			if s.MaxEntries != nil {
+				staking.MaxEntries = new(uint32(*s.MaxEntries))
+			}
+			assembleParams.AutobahnConfig.EvmStaking = staking
+		}
+		if a := ab.EvmAlloc; a != nil {
+			alloc := &sidecar.AutobahnEvmAllocParams{}
+			if a.OperatorBalanceSei != nil {
+				alloc.OperatorBalanceSei = uint64(*a.OperatorBalanceSei)
+			}
+			for _, account := range a.Accounts {
+				alloc.Accounts = append(alloc.Accounts, sidecar.AutobahnEvmAccountParam{Address: account.Address, BalanceSei: uint64(account.BalanceSei)})
+			}
+			assembleParams.AutobahnConfig.EvmAlloc = alloc
+		}
+		if ab.EpochLength != nil {
+			assembleParams.AutobahnConfig.EpochLength = uint64(*ab.EpochLength)
+		}
 	}
 	if err := assembleParams.Validate(); err != nil {
 		return nil, err
