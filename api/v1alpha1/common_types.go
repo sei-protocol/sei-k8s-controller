@@ -398,6 +398,8 @@ func ResolveExecutionEngine(engine *ExecutionEngineSpec, consensus *ConsensusSpe
 // are network-wide and create-only.
 // +kubebuilder:validation:XValidation:rule="has(self.evmChainId)",message="autobahn.evmChainId is required: the ceremony's autobahn.json has no default EVM chain ID"
 // +kubebuilder:validation:XValidation:rule="!has(self.blockInterval) || duration(self.blockInterval) > duration('0s')",message="blockInterval must be a positive duration"
+// +kubebuilder:validation:XValidation:rule="!has(self.evmStaking) || has(self.evmGovernance)",message="evmStaking requires evmGovernance: staking's bonded set is the electorate gov weighs votes by"
+// +kubebuilder:validation:XValidation:rule="!has(self.evmStaking) || (has(self.evmAlloc) && has(self.evmAlloc.operatorBalanceSei) && self.evmAlloc.operatorBalanceSei >= self.evmStaking.selfDelegationSei)",message="evmStaking requires evmAlloc.operatorBalanceSei of at least selfDelegationSei: each operator pays its self-delegation from its genesis balance"
 type AutobahnCeremonySpec struct {
 	// BlockInterval is autobahn.json block_interval, a Go duration string such
 	// as 400ms (the gen-autobahn-config default). Must be positive.
@@ -445,6 +447,103 @@ type AutobahnCeremonySpec struct {
 	// mode EvmOnly. Create-only, like the rest of this block.
 	// +optional
 	EvmGovernance *AutobahnEvmGovernanceSpec `json:"evmGovernance,omitempty"`
+
+	// EvmStaking writes autobahn.json evm_staking and an evm_stake for every
+	// validator, enabling the EVM-only staking precompile, whose bonded set
+	// becomes the committee and gov's electorate. Each validator's operator is
+	// its evm_voter address, which self-delegates from its evm_alloc balance.
+	// Requires evmGovernance and an evmAlloc.operatorBalanceSei that covers the
+	// self-delegation. Omitted leaves staking off.
+	// +optional
+	EvmStaking *AutobahnEvmStakingSpec `json:"evmStaking,omitempty"`
+
+	// EvmAlloc writes autobahn.json evm_alloc, the EVM accounts funded at
+	// genesis; every other account starts empty. seid's EVM-only executor
+	// refuses to start a chain whose alloc funds no account. Omitted writes no
+	// evm_alloc. Requires executionEngine mode EvmOnly.
+	// +optional
+	EvmAlloc *AutobahnEvmAllocSpec `json:"evmAlloc,omitempty"`
+
+	// EpochLength is genesis.json autobahn.epoch_length, the road blocks in an
+	// Autobahn epoch. Staking applies staged delegations and committee changes
+	// at epoch ends. Omitted keeps seid's default of 108000.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	EpochLength *int64 `json:"epochLength,omitempty"`
+}
+
+// AutobahnEvmStakingSpec is evm_staking and the stake each validator starts
+// with. selfDelegationSei is what gen-autobahn-config's
+// --evm-staking-self-delegation-sei sets, with a 1 SEI minimum
+// self-delegation; every other field replaces one staking precompile default,
+// and an omitted one keeps it.
+// +kubebuilder:validation:XValidation:rule="!has(self.unbondingTime) || (duration(self.unbondingTime) >= duration('1s') && duration(self.unbondingTime) <= duration('1281023h'))",message="unbondingTime must be between 1s and 1281023h"
+type AutobahnEvmStakingSpec struct {
+	// SelfDelegationSei is the whole SEI each validator's operator
+	// self-delegates at genesis.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	SelfDelegationSei int64 `json:"selfDelegationSei"`
+
+	// UnbondingTime is how long an undelegation takes to return its stake, a
+	// Go duration string such as 10m. Default 504h (21 days).
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$`
+	// +optional
+	UnbondingTime string `json:"unbondingTime,omitempty"`
+
+	// MaxValidators is the size of the bonded set. It must cover the
+	// network's replicas, since every genesis validator must bond. Default 35.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxValidators *int32 `json:"maxValidators,omitempty"`
+
+	// MaxEntries caps the pending unbonding and redelegation entries per
+	// delegator and validator pair. Default 7.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxEntries *int32 `json:"maxEntries,omitempty"`
+
+	// CreateValidatorEnabled lets the staking precompile's createValidator
+	// accept calls from the first block. Default false. Nodes dial only the
+	// validators in the ceremony's autobahn.json, so a validator created this
+	// way never votes; keep its stake well under a third of the total, or the
+	// chain halts once it joins the committee.
+	// +optional
+	CreateValidatorEnabled *bool `json:"createValidatorEnabled,omitempty"`
+}
+
+// AutobahnEvmAllocSpec is evm_alloc: a balance for every validator's operator
+// key and for each listed account. It must fund at least one account.
+// +kubebuilder:validation:XValidation:rule="has(self.operatorBalanceSei) || (has(self.accounts) && size(self.accounts) > 0)",message="evmAlloc must fund an account: set operatorBalanceSei or accounts"
+type AutobahnEvmAllocSpec struct {
+	// OperatorBalanceSei is the whole SEI each validator's operator key (its
+	// evm_voter address) starts with. With evmStaking it pays the
+	// self-delegation, and the rest pays for the operator's transactions.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	OperatorBalanceSei *int64 `json:"operatorBalanceSei,omitempty"`
+
+	// Accounts are further EVM accounts and their genesis balances. None may
+	// be a validator's operator key.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=address
+	// +optional
+	Accounts []AutobahnEvmAccount `json:"accounts,omitempty"`
+}
+
+// AutobahnEvmAccount is one evm_alloc account.
+type AutobahnEvmAccount struct {
+	// Address is the account's 0x-prefixed EVM address.
+	// +kubebuilder:validation:Pattern=`^0x[0-9a-fA-F]{40}$`
+	// +required
+	Address string `json:"address"`
+
+	// BalanceSei is the whole SEI the account starts with.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	BalanceSei int64 `json:"balanceSei"`
 }
 
 // AutobahnEvmGovernanceSpec is what gen-autobahn-config's

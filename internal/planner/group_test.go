@@ -365,6 +365,64 @@ func TestBuildGroupAssemblyPlan_PropagatesEvmGovernance(t *testing.T) {
 	}
 }
 
+func TestBuildGroupAssemblyPlan_PropagatesEvmStakingAndAlloc(t *testing.T) {
+	group := &seiv1alpha1.SeiNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: "staking-group", Namespace: "default"},
+		Spec: seiv1alpha1.SeiNetworkSpec{
+			Replicas: 1,
+			Genesis: seiv1alpha1.GenesisCeremonyConfig{
+				ChainID: sourceChainID, AccountBalance: testAccountBalance,
+			},
+			Consensus: &seiv1alpha1.NetworkConsensusSpec{
+				ConsensusSpec: seiv1alpha1.ConsensusSpec{Engine: seiv1alpha1.ConsensusEngineAutobahn},
+				Autobahn: &seiv1alpha1.AutobahnCeremonySpec{
+					EvmChainID:    new(int64(testEvmChainID)),
+					EvmGovernance: &seiv1alpha1.AutobahnEvmGovernanceSpec{VotingPeriod: "30s"},
+					EvmStaking: &seiv1alpha1.AutobahnEvmStakingSpec{
+						SelfDelegationSei: 100, UnbondingTime: "10m", MaxValidators: new(int32(4)), MaxEntries: new(int32(3)), CreateValidatorEnabled: new(true),
+					},
+					EvmAlloc: &seiv1alpha1.AutobahnEvmAllocSpec{
+						OperatorBalanceSei: new(int64(1000)),
+						Accounts:           []seiv1alpha1.AutobahnEvmAccount{{Address: "0x00000000000000000000000000000000000000aA", BalanceSei: 5}},
+					},
+					EpochLength: new(int64(200)),
+				},
+			},
+			ExecutionEngine: &seiv1alpha1.ExecutionEngineSpec{Mode: seiv1alpha1.ExecutionEngineEvmOnly},
+		},
+		Status: seiv1alpha1.SeiNetworkStatus{IncumbentNodes: []string{testNodeName}},
+	}
+
+	p, err := ForGroup(group)
+	if err != nil {
+		t.Fatalf("ForGroup: %v", err)
+	}
+	plan, err := p.BuildPlan(group)
+	if err != nil {
+		t.Fatalf("BuildPlan: %v", err)
+	}
+	var params sidecar.AssembleAndUploadGenesisTask
+	if err := json.Unmarshal(plan.Tasks[0].Params.Raw, &params); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	wire, err := json.Marshal((*params.ToTaskRequest().Params)["autobahnConfig"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"evmChainId":713700,"evmGovernance":{"votingPeriod":"30s"},` +
+		`"evmStaking":{"selfDelegationSei":100,"unbondingTime":"10m","maxValidators":4,"maxEntries":3,"createValidatorEnabled":true},` +
+		`"evmAlloc":{"operatorBalanceSei":1000,"accounts":[{"address":"0x00000000000000000000000000000000000000aA","balanceSei":5}]},` +
+		`"epochLength":200}`
+	if string(wire) != want {
+		t.Errorf("wire autobahnConfig =\n%s\nwant\n%s", wire, want)
+	}
+
+	group.Spec.Consensus.Autobahn.EvmAlloc.OperatorBalanceSei = new(int64(99))
+	if _, err := p.BuildPlan(group); err == nil {
+		t.Error("an operator balance below the self-delegation must fail plan construction")
+	}
+}
+
 func TestBuildGroupAssemblyPlan_UniqueIDsAcrossRebuilds(t *testing.T) {
 	group := &seiv1alpha1.SeiNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "det-group", Namespace: "default"},

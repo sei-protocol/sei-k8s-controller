@@ -68,3 +68,52 @@ func TestAssembleAndUploadGenesisTask_ToTaskRequest_AutobahnConfigOnlyUnderAutob
 		t.Fatal("autobahnConfig missing under Autobahn")
 	}
 }
+
+func TestAssembleAndUploadGenesisTask_ValidateAutobahnStakingAndAlloc(t *testing.T) {
+	gov := &AutobahnEvmGovernanceParams{VotingPeriod: "30s"}
+	funded := &AutobahnEvmAllocParams{OperatorBalanceSei: 1000}
+	zero := uint32(0)
+	overCap := uint32(AutobahnMaxBondedValidators + 1)
+	account := func(addr string, sei uint64) []AutobahnEvmAccountParam {
+		return []AutobahnEvmAccountParam{{Address: addr, BalanceSei: sei}}
+	}
+	const addr = "0x00000000000000000000000000000000000000aA"
+	cases := []struct {
+		name    string
+		cfg     *AutobahnConfigParams
+		wantErr string
+	}{
+		{name: "staking", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 100, UnbondingTime: "10m"}, EvmAlloc: funded, EpochLength: 200}},
+		{name: "staking without governance", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 100}, EvmAlloc: funded}, wantErr: "EvmStaking requires EvmGovernance"},
+		{name: "staking without alloc", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 100}}, wantErr: "OperatorBalanceSei of at least SelfDelegationSei 100"},
+		{name: "operator balance below self-delegation", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 100}, EvmAlloc: &AutobahnEvmAllocParams{OperatorBalanceSei: 99}}, wantErr: "at least SelfDelegationSei"},
+		{name: "zero self-delegation", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{}, EvmAlloc: funded}, wantErr: "SelfDelegationSei must be at least 1"},
+		{name: "unbonding below floor", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 1, UnbondingTime: "500ms"}, EvmAlloc: funded}, wantErr: "must be in"},
+		{name: "unparseable unbonding", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 1, UnbondingTime: "soon"}, EvmAlloc: funded}, wantErr: `UnbondingTime "soon"`},
+		{name: "zero max validators", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 1, MaxValidators: &zero}, EvmAlloc: funded}, wantErr: "MaxValidators 0"},
+		{name: "max validators above cap", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 1, MaxValidators: &overCap}, EvmAlloc: funded}, wantErr: "MaxValidators 101"},
+		{name: "zero max entries", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmGovernance: gov, EvmStaking: &AutobahnEvmStakingParams{SelfDelegationSei: 1, MaxEntries: &zero}, EvmAlloc: funded}, wantErr: "MaxEntries must be positive"},
+		{name: "alloc accounts only", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocParams{Accounts: account(addr, 5)}}},
+		{name: "alloc funds nothing", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocParams{}}, wantErr: "funds no account"},
+		{name: "alloc bad address", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocParams{Accounts: account("00000000000000000000000000000000000000aA", 5)}}, wantErr: "is not a 0x-prefixed EVM address"},
+		{name: "alloc zero balance", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocParams{Accounts: account(addr, 0)}}, wantErr: "BalanceSei must be at least 1"},
+		{name: "alloc repeated account", cfg: &AutobahnConfigParams{EvmChainID: testEvmChainID, EvmAlloc: &AutobahnEvmAllocParams{Accounts: append(account(addr, 1), account(strings.ToLower(addr), 1)...)}}, wantErr: "repeats"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := validNonForkTask(nil)
+			task.Autobahn = true
+			task.AutobahnConfig = tc.cfg
+			err := task.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("expected nil error, got %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error: got %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
